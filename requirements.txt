@@ -1,7 +1,10 @@
 # Content Pipeline — BĐS Personal Brand
 # Cài đặt: pip install -r requirements.txt
+#
+# Lưu ý: feedparser đã được thay bằng xml.etree.ElementTree (built-in) + requests
+# để tránh lỗi sgmllib3k trên Python 3.11+.
 
-feedparser==6.0.11
+requests>=2.31.0
 pytrends==4.9.2
 google-api-python-client==2.136.0
 python-dotenv==1.0.1

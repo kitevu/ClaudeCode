@@ -17,15 +17,17 @@ Cần có trong .env:
 
 from __future__ import annotations
 
+import email.utils
 import json
 import logging
 import os
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-import feedparser
+import requests
 from dotenv import load_dotenv
 from googleapiclient.discovery import build
 from pytrends.request import TrendReq
@@ -77,55 +79,123 @@ log = logging.getLogger(__name__)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# STEP 1a — RSS Feeds
+# STEP 1a — RSS Feeds  (XML parser thuần — không cần feedparser)
 # ─────────────────────────────────────────────────────────────────────────────
+
+_HEADERS = {"User-Agent": "Mozilla/5.0 ContentPipelineBDS/1.0"}
+
+
+def _parse_date(raw: str | None) -> datetime | None:
+    """Chuyển chuỗi ngày RSS/Atom sang datetime UTC. Trả về None nếu lỗi."""
+    if not raw:
+        return None
+    raw = raw.strip()
+    # RFC 2822 (RSS 2.0): "Mon, 13 Apr 2026 10:00:00 +0700"
+    try:
+        return email.utils.parsedate_to_datetime(raw).astimezone(timezone.utc)
+    except Exception:
+        pass
+    # ISO 8601 (Atom): "2026-04-13T10:00:00+07:00"
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except Exception:
+        pass
+    return None
+
+
+def _text(el: ET.Element | None) -> str:
+    """Lấy text an toàn từ element XML."""
+    if el is None:
+        return ""
+    return (el.text or "").strip()
+
+
+def _parse_feed_xml(xml_bytes: bytes, source_name: str, cutoff: datetime) -> list[dict[str, Any]]:
+    """
+    Parse RSS 2.0 hoặc Atom feed từ raw bytes.
+    Trả về list các bài mới hơn cutoff.
+    """
+    root = ET.fromstring(xml_bytes)
+    items: list[dict[str, Any]] = []
+
+    # ── Atom feed ────────────────────────────────────────────────────────────
+    if "atom" in root.tag.lower() or root.tag == "{http://www.w3.org/2005/Atom}feed":
+        ns = "http://www.w3.org/2005/Atom"
+        for entry in root.findall(f"{{{ns}}}entry"):
+            pub_raw = (
+                _text(entry.find(f"{{{ns}}}published"))
+                or _text(entry.find(f"{{{ns}}}updated"))
+            )
+            pub_dt = _parse_date(pub_raw)
+            if pub_dt is None or pub_dt < cutoff:
+                continue
+
+            link_el = entry.find(f"{{{ns}}}link")
+            url = ""
+            if link_el is not None:
+                url = link_el.get("href") or _text(link_el)
+
+            items.append({
+                "source_name":    source_name,
+                "title":          _text(entry.find(f"{{{ns}}}title")),
+                "url":            url,
+                "published_date": pub_dt.isoformat(),
+            })
+
+    # ── RSS 2.0 (và RSS 1.0 / RDF) ───────────────────────────────────────────
+    else:
+        channel = root.find("channel")
+        search_root = channel if channel is not None else root
+
+        for item in search_root.findall("item"):
+            pub_raw = (
+                _text(item.find("pubDate"))
+                or _text(item.find("{http://purl.org/dc/elements/1.1/}date"))
+            )
+            pub_dt = _parse_date(pub_raw)
+            if pub_dt is None or pub_dt < cutoff:
+                continue
+
+            items.append({
+                "source_name":    source_name,
+                "title":          _text(item.find("title")),
+                "url":            _text(item.find("link")),
+                "published_date": pub_dt.isoformat(),
+            })
+
+    return items
+
 
 def fetch_rss_articles() -> list[dict[str, Any]]:
     """
     Lấy bài đăng mới trong 24 giờ qua từ tất cả RSS feeds.
+    Dùng xml.etree.ElementTree + requests — không cần feedparser.
 
     Returns:
         List[dict] với keys: source_name, title, url, published_date
     """
-    cutoff = datetime.now(tz=timezone.utc) - timedelta(hours=24)
+    cutoff   = datetime.now(tz=timezone.utc) - timedelta(hours=24)
     articles: list[dict[str, Any]] = []
 
     for source_name, url in RSS_FEEDS.items():
         log.info(f"[RSS] Fetching: {source_name}")
         try:
-            feed = feedparser.parse(url, agent="Mozilla/5.0 ContentPipelineBDS/1.0")
+            resp = requests.get(url, headers=_HEADERS, timeout=15)
+            resp.raise_for_status()
 
-            if feed.bozo and not feed.entries:
-                log.warning(f"  ⚠ Feed lỗi: {feed.bozo_exception}")
-                continue
+            new_items = _parse_feed_xml(resp.content, source_name, cutoff)
+            articles.extend(new_items)
+            log.info(f"  -> {len(new_items)} bai moi trong 24h")
 
-            count_new = 0
-            for entry in feed.entries:
-                # Thử published_parsed trước, fallback sang updated_parsed
-                pub_struct = entry.get("published_parsed") or entry.get("updated_parsed")
-                if pub_struct is None:
-                    continue
-
-                pub_dt = datetime(*pub_struct[:6], tzinfo=timezone.utc)
-                if pub_dt < cutoff:
-                    continue  # bài cũ hơn 24h → bỏ qua
-
-                articles.append({
-                    "source_name":    source_name,
-                    "title":          entry.get("title", "").strip(),
-                    "url":            entry.get("link", ""),
-                    "published_date": pub_dt.isoformat(),
-                })
-                count_new += 1
-
-            log.info(f"  → {count_new} bài mới trong 24h")
-
+        except requests.RequestException as exc:
+            log.error(f"  X HTTP error {source_name}: {exc}")
+        except ET.ParseError as exc:
+            log.error(f"  X XML parse error {source_name}: {exc}")
         except Exception as exc:
-            log.error(f"  ✗ {source_name}: {exc}")
+            log.error(f"  X {source_name}: {exc}")
 
-    # Sắp xếp mới nhất lên trên
     articles.sort(key=lambda a: a["published_date"], reverse=True)
-    log.info(f"[RSS] Tổng cộng: {len(articles)} bài\n")
+    log.info(f"[RSS] Tong cong: {len(articles)} bai\n")
     return articles
 
 
@@ -134,28 +204,25 @@ def fetch_rss_articles() -> list[dict[str, Any]]:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _classify_signal(pct_change: float) -> str:
-    """Phân loại tín hiệu dựa trên % thay đổi interest."""
     if pct_change > 20:
-        return "Tăng mạnh"
+        return "Tang manh"
     if pct_change > 5:
-        return "Tăng nhẹ"
-    return "Bình thường"
+        return "Tang nhe"
+    return "Binh thuong"
 
 
 def fetch_google_trends() -> list[dict[str, Any]]:
     """
-    Lấy Google Trends tại VN, so sánh tuần hiện tại vs tuần trước.
-
-    pytrends giới hạn 5 keywords/request → tự động chia batch.
-
-    Returns:
-        List[dict] với keys: keyword, prev_week_avg, curr_week_avg,
-                              pct_change, signal_score
+    Lay Google Trends tai VN, so sanh tuan hien tai vs tuan truoc.
+    pytrends gioi han 5 keywords/request -> tu dong chia batch.
     """
     results: list[dict[str, Any]] = []
-    pytrends = TrendReq(hl="vi-VN", tz=420, timeout=(10, 25))  # UTC+7
+    try:
+        pytrends = TrendReq(hl="vi-VN", tz=420, timeout=(10, 25))  # UTC+7
+    except Exception as exc:
+        log.error(f"[Trends] Khong khoi tao duoc TrendReq (kiem tra ket noi mang): {exc}")
+        return results
 
-    # Chia keywords thành batch ≤5
     batch_size = 5
     batches = [
         TRENDS_KEYWORDS[i : i + batch_size]
@@ -169,21 +236,19 @@ def fetch_google_trends() -> list[dict[str, Any]]:
             df = pytrends.interest_over_time()
 
             if df.empty:
-                log.warning("  ⚠ Không có dữ liệu Trends cho batch này")
+                log.warning("  Khong co du lieu Trends cho batch nay")
                 continue
 
-            # Loại cột 'isPartial' nếu có
             if "isPartial" in df.columns:
                 df = df.drop(columns=["isPartial"])
 
-            # Chia đôi: nửa đầu = tuần trước, nửa sau = tuần hiện tại
             mid = len(df) // 2
             df_prev = df.iloc[:mid]
             df_curr = df.iloc[mid:]
 
             for kw in batch:
                 if kw not in df.columns:
-                    log.warning(f"  ⚠ Không có dữ liệu cho: {kw}")
+                    log.warning(f"  Khong co du lieu cho: {kw}")
                     continue
 
                 prev_avg = float(df_prev[kw].mean())
@@ -202,15 +267,14 @@ def fetch_google_trends() -> list[dict[str, Any]]:
                     "pct_change":    round(pct_change, 2),
                     "signal_score":  signal,
                 })
-                log.info(f"  {kw!r:40s}  {pct_change:+6.1f}%  → {signal}")
+                log.info(f"  {kw!r:40s}  {pct_change:+6.1f}%  -> {signal}")
 
-            # Tránh rate-limit của Google
-            time.sleep(2)
+            time.sleep(2)  # tranh rate-limit
 
         except Exception as exc:
-            log.error(f"  ✗ Google Trends batch {batch}: {exc}")
+            log.error(f"  X Google Trends batch {batch}: {exc}")
 
-    log.info(f"[Trends] Tổng cộng: {len(results)} keywords\n")
+    log.info(f"[Trends] Tong cong: {len(results)} keywords\n")
     return results
 
 
@@ -219,10 +283,7 @@ def fetch_google_trends() -> list[dict[str, Any]]:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _resolve_channel_id(youtube: Any, handle: str) -> str | None:
-    """
-    Chuyển đổi @handle → channel ID thông qua YouTube API.
-    Trả về None nếu không tìm thấy.
-    """
+    """Chuyen doi @handle -> channel ID qua YouTube API."""
     try:
         resp = (
             youtube.channels()
@@ -232,25 +293,20 @@ def _resolve_channel_id(youtube: Any, handle: str) -> str | None:
         items = resp.get("items", [])
         if items:
             return items[0]["id"]
-        log.warning(f"  ⚠ Không tìm thấy channel cho: {handle}")
+        log.warning(f"  Khong tim thay channel cho: {handle}")
         return None
     except Exception as exc:
-        log.warning(f"  ⚠ Không resolve được {handle}: {exc}")
+        log.warning(f"  Khong resolve duoc {handle}: {exc}")
         return None
 
 
 def fetch_youtube_videos() -> list[dict[str, Any]]:
     """
-    Lấy video mới (7 ngày qua) từ các channel, kèm signal_score = views/ngày.
-
-    Returns:
-        List[dict] với keys: video_id, handle, channel_title, title,
-                              published_at, view_count, like_count,
-                              days_since, views_per_day, url
-        Sắp xếp theo views_per_day giảm dần.
+    Lay video moi (7 ngay qua) tu cac channel, kem signal_score = views/ngay.
+    Sap xep theo views_per_day giam dan.
     """
     if not YOUTUBE_API_KEY:
-        log.warning("[YouTube] YOUTUBE_API_KEY chưa được set — bỏ qua bước này.\n")
+        log.warning("[YouTube] YOUTUBE_API_KEY chua duoc set -- bo qua buoc nay.\n")
         return []
 
     youtube = build("youtube", "v3", developerKey=YOUTUBE_API_KEY)
@@ -266,7 +322,6 @@ def fetch_youtube_videos() -> list[dict[str, Any]]:
             continue
 
         try:
-            # 1. Tìm video mới nhất trong 7 ngày
             search_resp = (
                 youtube.search()
                 .list(
@@ -286,10 +341,9 @@ def fetch_youtube_videos() -> list[dict[str, Any]]:
             ]
 
             if not video_ids:
-                log.info("  → Không có video mới trong 7 ngày")
+                log.info("  -> Khong co video moi trong 7 ngay")
                 continue
 
-            # 2. Lấy stats chi tiết cho từng video
             stats_resp = (
                 youtube.videos()
                 .list(part="snippet,statistics", id=",".join(video_ids))
@@ -301,8 +355,8 @@ def fetch_youtube_videos() -> list[dict[str, Any]]:
                 snippet = item["snippet"]
                 stats   = item.get("statistics", {})
 
-                pub_str  = snippet["publishedAt"]
-                pub_dt   = datetime.fromisoformat(pub_str.replace("Z", "+00:00"))
+                pub_str    = snippet["publishedAt"]
+                pub_dt     = datetime.fromisoformat(pub_str.replace("Z", "+00:00"))
                 days_since = max((now_utc - pub_dt).total_seconds() / 86400, 1)
 
                 view_count = int(stats.get("viewCount", 0))
@@ -323,51 +377,45 @@ def fetch_youtube_videos() -> list[dict[str, Any]]:
                 })
 
             top_vpd = max((v["views_per_day"] for v in batch_videos), default=0)
-            log.info(f"  → {len(batch_videos)} video | top views/ngày: {top_vpd:,.0f}")
+            log.info(f"  -> {len(batch_videos)} video | top views/ngay: {top_vpd:,.0f}")
             videos.extend(batch_videos)
 
-            time.sleep(0.5)  # tránh quota burst
+            time.sleep(0.5)
 
         except Exception as exc:
-            log.error(f"  ✗ YouTube {handle}: {exc}")
+            log.error(f"  X YouTube {handle}: {exc}")
 
-    # Sắp xếp theo views/ngày giảm dần → video viral lên đầu
     videos.sort(key=lambda v: v["views_per_day"], reverse=True)
-    log.info(f"[YouTube] Tổng cộng: {len(videos)} video\n")
+    log.info(f"[YouTube] Tong cong: {len(videos)} video\n")
     return videos
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Summary helpers
+# Summary
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _print_summary(payload: dict[str, Any]) -> None:
-    """In tóm tắt nhanh ra console sau khi chạy xong."""
     articles = payload["rss_articles"]
     trends   = payload["google_trends"]
     videos   = payload["youtube_videos"]
 
-    sep = "─" * 60
+    sep = "-" * 60
     log.info(sep)
-    log.info("TỔNG KẾT")
+    log.info("TONG KET")
     log.info(sep)
-
-    log.info(f"RSS    : {len(articles)} bài mới trong 24h")
+    log.info(f"RSS    : {len(articles)} bai moi trong 24h")
     if articles:
-        log.info(f"  Top bài: {articles[0]['title'][:70]}…")
+        log.info(f"  Top : {articles[0]['title'][:70]}")
 
     log.info(f"Trends : {len(trends)} keywords")
-    hot = [t for t in trends if t["signal_score"] != "Bình thường"]
-    for t in hot:
-        log.info(f"  {t['signal_score']:12s}  {t['keyword']}  ({t['pct_change']:+.1f}%)")
+    for t in trends:
+        if t["signal_score"] != "Binh thuong":
+            log.info(f"  {t['signal_score']:15s}  {t['keyword']}  ({t['pct_change']:+.1f}%)")
 
     log.info(f"YouTube: {len(videos)} video")
     if videos:
         top = videos[0]
-        log.info(
-            f"  Top viral: {top['title'][:55]}… "
-            f"({top['views_per_day']:,.0f} views/ngày)"
-        )
+        log.info(f"  Top : {top['title'][:55]}  ({top['views_per_day']:,.0f} views/ngay)")
 
     log.info(sep)
 
@@ -378,7 +426,7 @@ def _print_summary(payload: dict[str, Any]) -> None:
 
 def main() -> dict[str, Any]:
     log.info("=" * 60)
-    log.info("  CONTENT PIPELINE — BĐS PERSONAL BRAND")
+    log.info("  CONTENT PIPELINE -- BDS PERSONAL BRAND")
     log.info(f"  {datetime.now().strftime('%A, %d/%m/%Y %H:%M:%S')}")
     log.info("=" * 60 + "\n")
 
@@ -391,7 +439,6 @@ def main() -> dict[str, Any]:
         "youtube_videos": fetch_youtube_videos(),
     }
 
-    # Lưu kết quả ra file JSON theo ngày
     date_str = datetime.now().strftime("%Y-%m-%d")
     out_path = OUTPUT_DIR / f"pipeline_{date_str}.json"
     out_path.write_text(
@@ -400,7 +447,7 @@ def main() -> dict[str, Any]:
     )
 
     _print_summary(payload)
-    log.info(f"Đã lưu → {out_path}")
+    log.info(f"Da luu -> {out_path}")
 
     return payload
 
