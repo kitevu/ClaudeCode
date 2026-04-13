@@ -1,0 +1,12 @@
+# Secrets — never commit
+.env
+
+# Generated pipeline output
+pipeline_output/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
